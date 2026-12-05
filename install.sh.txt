@@ -1,0 +1,1088 @@
+#!/bin/bash
+# VPS Panel installer: Xray (VLESS/VMess/Trojan), WireGuard, SSH users + main menu
+# Target: Ubuntu 24.04 LTS. Run as root.
+set -e
+[ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
+. /etc/os-release
+if [ "$ID" != "ubuntu" ] || [ "${VERSION_ID%%.*}" -lt 24 ]; then
+  echo "This script targets Ubuntu 24.04 (found: $PRETTY_NAME)"; exit 1
+fi
+echo "================ VPS Panel ================"
+read -rp "Enter your domain pointed to this VPS (e.g. vpn.example.com), or press Enter to use the IP: " DOMAIN </dev/tty
+DOMAIN=$(echo "$DOMAIN" | tr -d ' ' | tr 'A-Z' 'a-z')
+export DEBIAN_FRONTEND=noninteractive
+echo ">> Installing packages..."
+apt-get update -y
+apt-get install -y vnstat ufw certbot dnsutils curl jq wireguard qrencode uuid-runtime openssl iptables ca-certificates
+
+echo ">> Opening firewall ports..."
+SSHP=$(ss -tlnp 2>/dev/null | awk '/sshd/{n=split($4,a,":"); print a[n]}' | sort -u | head -1)
+fw_allow() { # port/proto: add only if no identical rule exists yet
+  if ufw show added 2>/dev/null | grep -Eq "^ufw allow $1( |$)"; then echo "  skip $1 (already open)"; else ufw allow "$1" comment "${2:-vpspanel}" >/dev/null 2>&1 && echo "  opened $1"; fi
+}
+for p in 22 ${SSHP:-22}; do fw_allow ${p}/tcp ssh; done
+for x in 80/tcp 443/tcp 8080/tcp 8880/tcp 8444/tcp 7100:7900/tcp 7300/tcp 853/tcp 8053/tcp \
+         51820/udp 1194/udp 8443/udp 53/udp 88/udp 5300/udp 5353/udp 5354/udp 5667/udp; do
+  fw_allow $x
+done
+sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+ufw --force enable
+ufw status | head -15
+
+echo ">> Installing Xray..."
+bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
+
+IP=$(curl -fsS4 https://api.ipify.org || hostname -I | awk '{print $1}')
+mkdir -p /etc/vpspanel /usr/local/etc/xray
+echo "$IP" > /etc/vpspanel/ip
+curl -fsS -m 5 "http://ip-api.com/line/?fields=isp" > /etc/vpspanel/isp 2>/dev/null || echo Unknown > /etc/vpspanel/isp
+systemctl enable --now vnstat >/dev/null 2>&1 || true
+HOST="$IP"; REALCERT=0
+if [ -n "$DOMAIN" ]; then
+  DIP=$(dig +short A "$DOMAIN" | tail -1)
+  if [ "$DIP" != "$IP" ]; then
+    echo "WARNING: $DOMAIN resolves to '${DIP:-nothing}', but this VPS IP is $IP."
+    echo "Point the A record to $IP first (if using Cloudflare, set it to DNS only)."
+    read -rp "Continue anyway? (y/N): " yn </dev/tty
+    [ "$yn" = y ] || { echo "Aborted."; exit 1; }
+  fi
+  HOST="$DOMAIN"
+  echo ">> Getting TLS certificate for $DOMAIN..."
+  systemctl stop nginx apache2 2>/dev/null || true
+  while true; do
+    if certbot certonly --standalone -d "$DOMAIN" --register-unsafely-without-email --agree-tos -n; then
+      cp /etc/letsencrypt/live/$DOMAIN/fullchain.pem /etc/vpspanel/cert.pem
+      cp /etc/letsencrypt/live/$DOMAIN/privkey.pem /etc/vpspanel/key.pem
+      chmod 644 /etc/vpspanel/key.pem
+      echo "0 3 1 * * root certbot renew -q --deploy-hook 'cp /etc/letsencrypt/live/$DOMAIN/fullchain.pem /etc/vpspanel/cert.pem; cp /etc/letsencrypt/live/$DOMAIN/privkey.pem /etc/vpspanel/key.pem; systemctl restart xray; systemctl try-restart dnstt-doh'" > /etc/cron.d/vpspanel-cert
+      REALCERT=1; break
+    fi
+    echo
+    echo "Certificate failed. Check these:"
+    echo " 1) The VPS provider's own firewall (cloud firewall / security group) must allow TCP 80 and 443."
+    echo " 2) The domain's A record must point to $IP (if on Cloudflare, set it to DNS only)."
+    echo " 3) Wait a few minutes if you just changed DNS."
+    read -rp "Retry now? (y = retry, n = continue with self-signed): " yn </dev/tty
+    [ "$yn" = y ] || { echo "Using a self-signed certificate. You can retry later: menu > 8 TOOLS > 5."; break; }
+  done
+fi
+echo "$HOST" > /etc/vpspanel/host
+echo "$REALCERT" > /etc/vpspanel/realcert
+if [ "$REALCERT" = 0 ]; then
+  openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -subj "/CN=$HOST" \
+    -keyout /etc/vpspanel/key.pem -out /etc/vpspanel/cert.pem 2>/dev/null
+  chmod 644 /etc/vpspanel/key.pem
+fi
+
+cat > /usr/local/etc/xray/config.json <<'EOF'
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"tag":"vless","port":80,"protocol":"vless",
+     "settings":{"clients":[],"decryption":"none"},
+     "streamSettings":{"network":"ws","wsSettings":{"path":"/vless"}}},
+    {"tag":"vmess","port":8080,"protocol":"vmess",
+     "settings":{"clients":[]},
+     "streamSettings":{"network":"ws","wsSettings":{"path":"/vmess"}}},
+    {"tag":"trojan","port":443,"protocol":"trojan",
+     "settings":{"clients":[]},
+     "streamSettings":{"network":"tcp","security":"tls",
+       "tlsSettings":{"certificates":[{"certificateFile":"/etc/vpspanel/cert.pem","keyFile":"/etc/vpspanel/key.pem"}]}}}
+  ],
+  "outbounds": [{"protocol":"freedom"}]
+}
+EOF
+
+echo ">> Setting up WireGuard..."
+mkdir -p /etc/wireguard/clients
+if [ ! -f /etc/wireguard/wg0.conf ]; then
+  NIC=$(ip -o -4 route show to default | awk '{print $5}' | head -1)
+  wg genkey | tee /etc/wireguard/server.key | wg pubkey > /etc/wireguard/server.pub
+  chmod 600 /etc/wireguard/server.key
+  cat > /etc/wireguard/wg0.conf <<EOF
+[Interface]
+Address = 10.66.66.1/24
+ListenPort = 51820
+PrivateKey = $(cat /etc/wireguard/server.key)
+PostUp = iptables -I FORWARD 1 -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o $NIC -j MASQUERADE
+PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o $NIC -j MASQUERADE
+EOF
+fi
+echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-vpspanel.conf
+sysctl -p /etc/sysctl.d/99-vpspanel.conf >/dev/null
+
+cat > /usr/local/bin/menu <<'MENU'
+#!/bin/bash
+[ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
+XC=/usr/local/etc/xray/config.json
+IP=$(cat /etc/vpspanel/host)
+INSEC=$([ "$(cat /etc/vpspanel/realcert)" = 1 ] && echo 0 || echo 1)
+C='\e[36m'; G='\e[32m'; R='\e[31m'; Y='\e[33m'; M='\e[35m'; N='\e[0m'
+
+st() { systemctl cat "$1" >/dev/null 2>&1 || { [ "$1" = ssh ] || { echo -e "${Y}NOT INSTALLED${N}"; return; }; }
+  systemctl is-active --quiet "$1" || { [ "$1" = ssh ] && systemctl is-active --quiet ssh.socket; } && echo -e "${G}ONLINE${N}" || echo -e "${R}OFFLINE${N}"; }
+pause() { read -rp "Press Enter..." _; }
+
+
+xray_add() { # tag
+  local tag=$1 name days uuid exp
+  read -rp "Username: " name; [ -z "$name" ] && return
+  read -rp "Days valid [30]: " days; days=${days:-30}
+  uuid=$(uuidgen); exp=$(date -d "+$days days" +%F)
+  if [ "$tag" = ssws ]; then
+    jq --arg u "$uuid" --arg n "$name" '(.inbounds[]|select(.tag=="ssws").settings.clients)+=[{"password":$u,"method":"chacha20-ietf-poly1305","email":$n}]' $XC > /tmp/x.json
+  elif [ "$tag" = trojan ]; then
+    jq --arg u "$uuid" --arg n "$name" '(.inbounds[]|select(.tag=="trojan").settings.clients)+=[{"password":$u,"email":$n}]' $XC > /tmp/x.json
+  else
+    jq --arg t "$tag" --arg u "$uuid" --arg n "$name" '(.inbounds[]|select(.tag==$t).settings.clients)+=[{"id":$u,"email":$n}]' $XC > /tmp/x.json
+  fi
+  mv /tmp/x.json $XC; echo "$tag $name $exp" >> /etc/vpspanel/expiry.db
+  systemctl restart xray
+  echo
+  case $tag in
+    vless) echo "vless://$uuid@$IP:80?type=ws&path=%2Fvless&security=none#$name";;
+    vmess) echo "vmess://$(echo -n "{\"v\":\"2\",\"ps\":\"$name\",\"add\":\"$IP\",\"port\":\"8080\",\"id\":\"$uuid\",\"aid\":\"0\",\"net\":\"ws\",\"path\":\"/vmess\",\"tls\":\"\"}" | base64 -w0)";;
+    ssws) echo "ss://$(echo -n "chacha20-ietf-poly1305:$uuid" | base64 -w0)@$IP:8880?type=ws&path=%2Fssws#$name";;
+    trojan) echo "trojan://$uuid@$IP:443?security=tls&allowInsecure=$INSEC&sni=$IP#$name";;
+  esac
+  echo "Expires: $exp"; pause
+}
+
+xray_del() {
+  read -rp "Username to delete: " name; [ -z "$name" ] && return
+  jq --arg n "$name" '(.inbounds[].settings.clients)|=map(select(.email!=$n))' $XC > /tmp/x.json && mv /tmp/x.json $XC
+  sed -i "/ $name /d" /etc/vpspanel/expiry.db 2>/dev/null
+  systemctl restart xray; echo "Deleted (if existed)."; pause
+}
+
+xray_menu() {
+  clear; echo -e "${Y}== $1 ==${N}"; echo "1) Add user  2) Delete user  3) List users  x) Back"
+  read -rp "> " a
+  case $a in
+    1) xray_add "$2";; 2) xray_del;;
+    3) jq -r --arg t "$2" '.inbounds[]|select(.tag==$t).settings.clients[].email' $XC; pause;;
+  esac
+}
+
+ssh_menu() {
+  clear; echo -e "${Y}== SSH ==${N}"; echo "1) Add user  2) Delete user  3) List users  x) Back"
+  read -rp "> " a
+  case $a in
+    1) read -rp "Username: " u; read -rp "Password: " p; read -rp "Days [30]: " d; d=${d:-30}
+       useradd -M -s /bin/false -e "$(date -d "+$d days" +%F)" "$u" && echo "$u:$p" | chpasswd \
+       && echo "Created. Host $IP port 22, expires $(date -d "+$d days" +%F)"; pause;;
+    2) read -rp "Username: " u; userdel "$u" && echo Deleted; pause;;
+    3) awk -F: '$3>=1000 && $7=="/bin/false"{print $1}' /etc/passwd; pause;;
+  esac
+}
+
+wg_menu() {
+  clear; echo -e "${Y}== WIREGUARD ==${N}"; echo "1) Add client  2) List peers  x) Back"
+  read -rp "> " a
+  case $a in
+    1) read -rp "Client name: " n; [ -z "$n" ] && return
+       k=$(wg genkey); pub=$(echo "$k" | wg pubkey)
+       i=$(( $(grep -c '^\[Peer\]' /etc/wireguard/wg0.conf) + 2 ))
+       cat >> /etc/wireguard/wg0.conf <<EOF
+
+[Peer]
+# $n
+PublicKey = $pub
+AllowedIPs = 10.66.66.$i/32
+EOF
+       cat > /etc/wireguard/clients/$n.conf <<EOF
+[Interface]
+PrivateKey = $k
+Address = 10.66.66.$i/32
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = $(cat /etc/wireguard/server.pub)
+Endpoint = $IP:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+EOF
+       systemctl restart wg-quick@wg0
+       cat /etc/wireguard/clients/$n.conf; qrencode -t ansiutf8 < /etc/wireguard/clients/$n.conf
+       echo "Saved: /etc/wireguard/clients/$n.conf"; pause;;
+    2) wg show; pause;;
+  esac
+}
+
+status_menu() {
+  clear; for s in xray ssh wg-quick@wg0; do printf "%-14s " "$s"; st $s; echo; done
+  free -h | head -2; df -h / | tail -1; uptime -p; pause
+}
+
+uninstall() {
+  read -rp "Remove Xray, WireGuard config and panel? (yes/no): " a; [ "$a" = yes ] || return
+  systemctl disable --now xray wg-quick@wg0 2>/dev/null
+  bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ remove --purge
+  rm -rf /etc/vpspanel /etc/wireguard /usr/local/bin/menu; echo Done; exit 0
+}
+
+NIC=$(ip -o -4 route show to default | awk '{print $5}' | head -1)
+
+ensure_pkg() { dpkg -s "$1" >/dev/null 2>&1 || { apt-get update -y >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y "$1"; }; }
+
+# ---------- 5 SSWS (Shadowsocks over WebSocket, via Xray) ----------
+ssws_menu() {
+  if ! jq -e '.inbounds[]|select(.tag=="ssws")' $XC >/dev/null; then
+    jq '.inbounds += [{"tag":"ssws","port":8880,"protocol":"shadowsocks","settings":{"clients":[],"network":"tcp,udp"},"streamSettings":{"network":"ws","wsSettings":{"path":"/ssws"}}}]' $XC > /tmp/x.json && mv /tmp/x.json $XC
+    systemctl restart xray
+  fi
+  xray_menu SSWS ssws
+}
+
+# ---------- 14 OPENVPN ----------
+ovpn_setup() {
+  [ -f /etc/openvpn/server/server.conf ] && return 0
+  ensure_pkg openvpn; ensure_pkg easy-rsa
+  rm -rf /etc/openvpn/easy-rsa; make-cadir /etc/openvpn/easy-rsa; cd /etc/openvpn/easy-rsa || return 1
+  ./easyrsa --batch init-pki >/dev/null && ./easyrsa --batch build-ca nopass >/dev/null && ./easyrsa --batch build-server-full server nopass >/dev/null || { echo "PKI failed"; return 1; }
+  openvpn --genkey secret /etc/openvpn/server/tls-crypt.key
+  cp pki/ca.crt pki/issued/server.crt pki/private/server.key /etc/openvpn/server/
+  cat > /etc/openvpn/server/server.conf <<EOC
+port 1194
+proto udp
+dev tun
+ca ca.crt
+cert server.crt
+key server.key
+dh none
+tls-crypt tls-crypt.key
+server 10.8.0.0 255.255.255.0
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 1.1.1.1"
+keepalive 10 120
+data-ciphers AES-256-GCM:AES-128-GCM
+user nobody
+group nogroup
+persist-key
+persist-tun
+status /var/log/openvpn-status.log
+verb 3
+EOC
+  cat > /etc/systemd/system/vpspanel-ovpn-nat.service <<EOC
+[Unit]
+Description=OpenVPN NAT
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o $NIC -j MASQUERADE
+ExecStart=/sbin/iptables -I FORWARD 1 -s 10.8.0.0/24 -j ACCEPT
+ExecStop=/sbin/iptables -t nat -D POSTROUTING -s 10.8.0.0/24 -o $NIC -j MASQUERADE
+ExecStop=/sbin/iptables -D FORWARD -s 10.8.0.0/24 -j ACCEPT
+[Install]
+WantedBy=multi-user.target
+EOC
+  systemctl daemon-reload; systemctl enable --now vpspanel-ovpn-nat openvpn-server@server
+}
+ovpn_menu() {
+  clear; echo -e "${Y}== OPENVPN ==${N}"; echo "1) Add client (.ovpn)  2) List clients  x) Back"; read -rp "> " a
+  case $a in
+    1) ovpn_setup || { pause; return; }
+       read -rp "Client name: " n; [ -z "$n" ] && return
+       cd /etc/openvpn/easy-rsa && ./easyrsa --batch build-client-full "$n" nopass >/dev/null
+       f=/root/$n.ovpn
+       { echo "client"; echo "dev tun"; echo "proto udp"; echo "remote $IP 1194"; echo "resolv-retry infinite"; echo "nobind"
+         echo "persist-key"; echo "persist-tun"; echo "remote-cert-tls server"; echo "data-ciphers AES-256-GCM:AES-128-GCM"; echo "verb 3"
+         echo "<ca>"; cat pki/ca.crt; echo "</ca>"
+         echo "<cert>"; openssl x509 -in pki/issued/$n.crt; echo "</cert>"
+         echo "<key>"; cat pki/private/$n.key; echo "</key>"
+         echo "<tls-crypt>"; cat /etc/openvpn/server/tls-crypt.key; echo "</tls-crypt>"; } > $f
+       echo "Client file saved: $f  (download it with SFTP in Termius)"; pause;;
+    2) ls /etc/openvpn/easy-rsa/pki/issued 2>/dev/null | sed 's/.crt//' | grep -v '^server$'; pause;;
+  esac
+}
+
+# ---------- 18 HYSTERIA 2 ----------
+hy_write() {
+  { echo "listen: :8443"; echo "tls:"; echo "  cert: /etc/vpspanel/cert.pem"; echo "  key: /etc/vpspanel/key.pem"
+    echo "auth:"; echo "  type: userpass"; echo "  userpass:"
+    while read -r n p; do [ -n "$n" ] && echo "    $n: $p"; done < /etc/vpspanel/hy_users
+    echo "masquerade:"; echo "  type: proxy"; echo "  proxy:"; echo "    url: https://www.bing.com"; echo "    rewriteHost: true"; } > /etc/hysteria/config.yaml
+  systemctl enable hysteria-server >/dev/null 2>&1; systemctl restart hysteria-server
+}
+hy_menu() {
+  clear; echo -e "${Y}== HYSTERIA 2 (UDP 8443) ==${N}"; echo "1) Add user  2) Delete user  3) List users  x) Back"; read -rp "> " a
+  [ -x /usr/local/bin/hysteria ] || [ "$a" = x ] || { echo "Installing Hysteria 2..."; bash <(curl -fsSL https://get.hy2.sh/) || { pause; return; }; mkdir -p /etc/hysteria; }
+  touch /etc/vpspanel/hy_users
+  case $a in
+    1) read -rp "Username: " n; [ -z "$n" ] && return; p=$(uuidgen); echo "$n $p" >> /etc/vpspanel/hy_users; hy_write
+       echo "hysteria2://$n:$p@$IP:8443/?sni=$IP&insecure=$INSEC#$n"; pause;;
+    2) read -rp "Username: " n; sed -i "/^$n /d" /etc/vpspanel/hy_users; if [ -s /etc/vpspanel/hy_users ]; then hy_write; else systemctl stop hysteria-server; fi; echo Done; pause;;
+    3) cut -d' ' -f1 /etc/vpspanel/hy_users; pause;;
+  esac
+}
+
+# ---------- 19 ANYTLS (sing-box) ----------
+any_write() {
+  jq -n --rawfile u /etc/vpspanel/any_users '{log:{level:"warn"},inbounds:[{type:"anytls",listen:"::",listen_port:8444,users:([$u|split("\n")[]|select(length>0)|split(" ")|{name:.[0],password:.[1]}]),tls:{enabled:true,certificate_path:"/etc/vpspanel/cert.pem",key_path:"/etc/vpspanel/key.pem"}}],outbounds:[{type:"direct"}]}' > /etc/sing-box/config.json
+  systemctl enable sing-box >/dev/null 2>&1; systemctl restart sing-box
+}
+any_menu() {
+  clear; echo -e "${Y}== ANYTLS (TCP 8444, sing-box) ==${N}"; echo "1) Add user  2) Delete user  3) List users  x) Back"; read -rp "> " a
+  [ "$a" = x ] || command -v sing-box >/dev/null || { echo "Installing sing-box..."; curl -fsSL https://sing-box.app/install.sh | sh || { pause; return; }; }
+  mkdir -p /etc/sing-box; touch /etc/vpspanel/any_users
+  case $a in
+    1) read -rp "Username: " n; [ -z "$n" ] && return; p=$(uuidgen); echo "$n $p" >> /etc/vpspanel/any_users; any_write
+       systemctl is-active --quiet sing-box || echo "WARNING: sing-box failed to start (needs version with AnyTLS support). Check: journalctl -u sing-box"
+       echo "anytls://$p@$IP:8444?sni=$IP&insecure=$INSEC#$n"; pause;;
+    2) read -rp "Username: " n; sed -i "/^$n /d" /etc/vpspanel/any_users; any_write; echo Done; pause;;
+    3) cut -d' ' -f1 /etc/vpspanel/any_users; pause;;
+  esac
+}
+
+# ---------- 13 UDP CUSTOM (UDPGW for SSH apps) ----------
+udpc_menu() {
+  clear; echo -e "${Y}== UDP CUSTOM (badvpn-udpgw, ports 7100-7900) ==${N}"
+  if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
+    echo "Building badvpn-udpgw 1.999.130 from source (github.com/ambrop72/badvpn)..."
+    apt-get update -y >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake git >/dev/null || { echo "Could not install build tools"; pause; return; }
+    rm -rf /tmp/badvpn
+    git clone -q --depth 1 --branch 1.999.130 https://github.com/ambrop72/badvpn.git /tmp/badvpn \
+      && mkdir /tmp/badvpn/build && cd /tmp/badvpn/build \
+      && cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 >/dev/null \
+      && make -j"$(nproc)" >/dev/null \
+      && install -m 755 udpgw/badvpn-udpgw /usr/local/bin/badvpn-udpgw \
+      || { echo "Build failed"; cd /; pause; return; }
+    cd /; rm -rf /tmp/badvpn
+  fi
+  cat > /etc/systemd/system/udpgw.service <<EOC
+[Unit]
+Description=badvpn udpgw
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 0.0.0.0:7300 --max-clients 500 --max-connections-for-client 20
+User=nobody
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOC
+  cat > /etc/systemd/system/udpgw-nat.service <<EOC
+[Unit]
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/iptables -t nat -A PREROUTING -i $NIC -p tcp --dport 7100:7900 -j REDIRECT --to-ports 7300
+ExecStop=/sbin/iptables -t nat -D PREROUTING -i $NIC -p tcp --dport 7100:7900 -j REDIRECT --to-ports 7300
+[Install]
+WantedBy=multi-user.target
+EOC
+  ufw allow 7100:7900/tcp >/dev/null 2>&1
+  systemctl daemon-reload
+  systemctl restart udpgw-nat 2>/dev/null; systemctl enable udpgw-nat >/dev/null 2>&1
+  systemctl enable --now udpgw
+  sleep 1; echo "Status: $(systemctl is-active udpgw)"
+  echo "UDPGW ports: 7100-7900 (all forwarded to 7300). In your SSH tunnel app use UDPGW 127.0.0.1:7300 (or any port in 7100-7900) with the SSH users from menu 1."; pause
+}
+
+# ---------- 15 DNSTT (SlowDNS + FastDNS tuning + DNS Boost) ----------
+dnstt_unit() { # name port mtu domain upstream nice
+  cat > /etc/systemd/system/$1.service <<EOC
+[Unit]
+Description=DNSTT $1
+After=network.target
+[Service]
+ExecStart=/usr/local/bin/dnstt-server -udp :$2 -mtu $3 -privkey-file /etc/slowdns/server.key $4 $5
+Restart=always
+Nice=$6
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+EOC
+}
+dnstt_write_all() { # nice for fast/boost
+  local nice=${1:-0} ns fns bns
+  ns=$(cat /etc/slowdns/ns); fns=$(cat /etc/slowdns/ns_fast); bns=$(cat /etc/slowdns/ns_boost)
+  dnstt_unit slowdns 5300 512 "$ns" 127.0.0.1:22 0
+  dnstt_unit fastdns 5353 1232 "$fns" 127.0.0.1:109 "$nice"
+  dnstt_unit dnsboost 5354 1232 "$bns" 127.0.0.1:109 "$nice"
+  jq -n --arg a "$ns" --arg b "$fns" --arg c "$bns" '{($a):5300,($b):5353,($c):5354}' > /etc/slowdns/routes.json
+  cat > /etc/systemd/system/dnstt-router.service <<EOC
+[Unit]
+Description=DNSTT domain router (UDP 53, 88)
+After=network.target
+[Service]
+Environment=ROUTER_PORTS=53,88
+ExecStart=/usr/bin/python3 /usr/local/bin/dnstt-router.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOC
+  cat > /etc/systemd/system/dnstt-doh.service <<EOC
+[Unit]
+Description=DNSTT direct DoH (8053) and DoT (853)
+After=network.target dnstt-router.service
+[Service]
+Environment=DOT_PORT=853
+Environment=DOH_PORT=8053
+ExecStart=/usr/bin/python3 /usr/local/bin/dnstt-doh.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOC
+  systemctl daemon-reload
+  for u in slowdns fastdns dnsboost dnstt-router dnstt-doh; do systemctl enable $u >/dev/null 2>&1; systemctl restart $u; done
+}
+fast_on() {
+  printf 'net.core.rmem_max=33554432\nnet.core.wmem_max=33554432\nnet.core.rmem_default=8388608\nnet.core.wmem_default=8388608\nnet.core.netdev_max_backlog=10000\n' > /etc/sysctl.d/98-dnstt-fast.conf
+  sysctl -p /etc/sysctl.d/98-dnstt-fast.conf >/dev/null
+  cat > /etc/systemd/system/dnstt-qos.service <<EOC
+[Unit]
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/iptables -t mangle -A OUTPUT -p udp --sport 53 -j DSCP --set-dscp-class EF
+ExecStop=/sbin/iptables -t mangle -D OUTPUT -p udp --sport 53 -j DSCP --set-dscp-class EF
+[Install]
+WantedBy=multi-user.target
+EOC
+  systemctl daemon-reload; systemctl enable --now dnstt-qos >/dev/null 2>&1
+  echo on > /etc/slowdns/fast; dnstt_write_all -5
+}
+fast_off() {
+  rm -f /etc/sysctl.d/98-dnstt-fast.conf; systemctl disable --now dnstt-qos >/dev/null 2>&1
+  echo off > /etc/slowdns/fast; dnstt_write_all 0
+}
+dropbear_setup() {
+  ensure_pkg dropbear-bin 2>/dev/null || ensure_pkg dropbear
+  [ -x /usr/sbin/dropbear ] || ensure_pkg dropbear
+  grep -qx '/bin/false' /etc/shells || echo /bin/false >> /etc/shells
+  # The packaged dropbear.service (default port 22, NO_START quirks) is not used: it conflicts with sshd and fails.
+  systemctl disable --now dropbear >/dev/null 2>&1; systemctl mask dropbear >/dev/null 2>&1
+  mkdir -p /etc/dropbear
+  [ -s /etc/dropbear/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+  [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key >/dev/null 2>&1
+  [ -s /etc/dropbear/dropbear_rsa_host_key ] || dropbearkey -t rsa -s 2048 -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+  cat > /etc/systemd/system/dropbear-dnstt.service <<'DBU'
+[Unit]
+Description=Dropbear SSH backend for DNSTT (127.0.0.1:109)
+After=network.target
+[Service]
+ExecStart=/usr/sbin/dropbear -F -E -R -p 127.0.0.1:109
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+DBU
+  systemctl daemon-reload
+  systemctl stop dropbear-dnstt >/dev/null 2>&1
+  if ss -tlnH 2>/dev/null | awk '{print $4}' | grep -q '[:.]109$'; then
+    echo "WARNING: something else is already listening on port 109:"; ss -tlnp 2>/dev/null | grep '[:.]109 '
+  fi
+  systemctl enable dropbear-dnstt >/dev/null 2>&1
+  if ! systemctl restart dropbear-dnstt; then
+    echo "WARNING: Dropbear did not start. Last log lines (script continues):"
+    journalctl -u dropbear-dnstt --no-pager -n 20 2>/dev/null
+  elif ! ss -tlnH 2>/dev/null | awk '{print $4}' | grep -q '127.0.0.1:109$'; then
+    echo "WARNING: Dropbear is running but not listening on 127.0.0.1:109"; journalctl -u dropbear-dnstt --no-pager -n 10 2>/dev/null
+  else
+    echo "Dropbear OK on 127.0.0.1:109"
+  fi
+  return 0
+}
+write_dnstt_py() {
+  cat > /usr/local/bin/dnstt-router.py <<'PYEOF'
+#!/usr/bin/env python3
+# DNS router: receives DNS queries on several UDP ports and forwards each one
+# to the dnstt-server instance whose domain matches the query name.
+import asyncio, json, os
+
+CONF = os.environ.get("ROUTER_CONF", "/etc/slowdns/routes.json")  # {"domain": backend_port}
+PORTS = [int(p) for p in os.environ.get("ROUTER_PORTS", "53,88").split(",")]
+HOST = "127.0.0.1"
+
+
+def qname(data):
+    try:
+        i, labels = 12, []
+        while True:
+            n = data[i]
+            if n == 0:
+                break
+            if n & 0xC0:
+                return None
+            labels.append(data[i + 1:i + 1 + n].decode("ascii", "ignore").lower())
+            i += 1 + n
+        return ".".join(labels)
+    except Exception:
+        return None
+
+
+def pick(routes, name):
+    if not name:
+        return None
+    for dom, port in routes.items():
+        if name == dom or name.endswith("." + dom):
+            return port
+    return None
+
+
+class Router(asyncio.DatagramProtocol):
+    def __init__(self, routes):
+        self.routes = routes
+
+    def connection_made(self, transport):
+        self.t = transport
+
+    def datagram_received(self, data, addr):
+        asyncio.ensure_future(self.handle(data, addr))
+
+    async def handle(self, data, addr):
+        port = pick(self.routes, qname(data))
+        if port is None:
+            return
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        class P(asyncio.DatagramProtocol):
+            def datagram_received(s, d, a):
+                if not fut.done():
+                    fut.set_result(d)
+
+            def error_received(s, e):
+                if not fut.done():
+                    fut.set_result(None)
+
+        tr, _ = await loop.create_datagram_endpoint(P, remote_addr=(HOST, port))
+        try:
+            tr.sendto(data)
+            r = await asyncio.wait_for(fut, 5)
+            if r:
+                self.t.sendto(r, addr)
+        except Exception:
+            pass
+        finally:
+            tr.close()
+
+
+async def main():
+    with open(CONF) as f:
+        routes = {k.lower().strip("."): int(v) for k, v in json.load(f).items()}
+    loop = asyncio.get_running_loop()
+    for p in PORTS:
+        await loop.create_datagram_endpoint(lambda: Router(routes), local_addr=("0.0.0.0", p))
+    await asyncio.Event().wait()
+
+
+asyncio.run(main())
+PYEOF
+  cat > /usr/local/bin/dnstt-doh.py <<'PYEOF'
+#!/usr/bin/env python3
+# Direct DoT (TCP/TLS) and DoH (HTTPS, HTTP/1.1) front end. Every DNS message is
+# forwarded over UDP to the local DNS router.
+import asyncio, base64, os, ssl, struct
+
+UP = ("127.0.0.1", int(os.environ.get("UP_PORT", "53")))
+CERT = os.environ.get("TLS_CERT", "/etc/vpspanel/cert.pem")
+KEY = os.environ.get("TLS_KEY", "/etc/vpspanel/key.pem")
+DOT_PORT = int(os.environ.get("DOT_PORT", "853"))
+DOH_PORT = int(os.environ.get("DOH_PORT", "8053"))
+
+
+async def query(msg):
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    class P(asyncio.DatagramProtocol):
+        def datagram_received(s, d, a):
+            if not fut.done():
+                fut.set_result(d)
+
+        def error_received(s, e):
+            if not fut.done():
+                fut.set_result(None)
+
+    tr, _ = await loop.create_datagram_endpoint(P, remote_addr=UP)
+    try:
+        tr.sendto(msg)
+        return await asyncio.wait_for(fut, 5)
+    except Exception:
+        return None
+    finally:
+        tr.close()
+
+
+async def dot(reader, writer):
+    lock = asyncio.Lock()
+
+    async def one(msg):
+        r = await query(msg)
+        if r:
+            async with lock:
+                writer.write(struct.pack(">H", len(r)) + r)
+                await writer.drain()
+
+    try:
+        while True:
+            n = struct.unpack(">H", await asyncio.wait_for(reader.readexactly(2), 60))[0]
+            msg = await reader.readexactly(n)
+            asyncio.ensure_future(one(msg))
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+def resp(code, body=b"", ctype="text/plain"):
+    reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 502: "Bad Gateway"}[code]
+    return (f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
+            f"Cache-Control: no-store\r\nConnection: keep-alive\r\n\r\n").encode() + body
+
+
+async def doh(reader, writer):
+    try:
+        while True:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 60)
+            lines = head.decode("latin1").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            hdrs = {}
+            for l in lines[1:]:
+                if ":" in l:
+                    k, v = l.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            body = b""
+            if "content-length" in hdrs:
+                body = await reader.readexactly(int(hdrs["content-length"]))
+            path, _, qs = target.partition("?")
+            if path != "/dns-query":
+                writer.write(resp(404, b"not found\n"))
+            elif method == "POST":
+                msg = body
+            elif method == "GET":
+                msg = None
+                for kv in qs.split("&"):
+                    if kv.startswith("dns="):
+                        s = kv[4:]
+                        msg = base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+                if msg is None:
+                    writer.write(resp(400, b"missing dns\n"))
+                    await writer.drain()
+                    continue
+            else:
+                writer.write(resp(405))
+                await writer.drain()
+                continue
+            if path == "/dns-query" and method in ("POST", "GET"):
+                r = await query(msg)
+                writer.write(resp(200, r, "application/dns-message") if r else resp(502, b"upstream timeout\n"))
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def main():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CERT, KEY)
+    ctx.set_alpn_protocols(["http/1.1"])
+    ctx2 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx2.load_cert_chain(CERT, KEY)
+    await asyncio.start_server(dot, "0.0.0.0", DOT_PORT, ssl=ctx2)
+    await asyncio.start_server(doh, "0.0.0.0", DOH_PORT, ssl=ctx)
+    await asyncio.Event().wait()
+
+
+asyncio.run(main())
+PYEOF
+  chmod 755 /usr/local/bin/dnstt-router.py /usr/local/bin/dnstt-doh.py
+}
+dnstt_install() {
+  local old parent ns fns bns x
+  old=$(cat /etc/slowdns/ns 2>/dev/null)
+  echo "DNSTT suite needs an A record (ns1.yourdomain -> $(cat /etc/vpspanel/ip)) and one NS record per mode pointing to it."
+  read -rp "SlowDNS NS domain [${old:-dns.example.com}]: " ns; ns=${ns:-$old}; [ -z "$ns" ] && return 1
+  parent=${ns#*.}
+  read -rp "FastDNS NS domain [fast.$parent]: " fns; fns=${fns:-fast.$parent}
+  read -rp "DNSBoost NS domain [boost.$parent]: " bns; bns=${bns:-boost.$parent}
+  echo "Create these NS records (host -> ns1.$parent): ${ns%%.*}, ${fns%%.*}, ${bns%%.*}  (zone $parent)"
+  ensure_pkg golang-go
+  GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install www.bamsoftware.com/git/dnstt.git/dnstt-server@latest || { echo "Build failed"; return 1; }
+  mkdir -p /etc/slowdns; cd /etc/slowdns || return 1
+  [ -f server.key ] || dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub
+  echo "$ns" > ns; echo "$fns" > ns_fast; echo "$bns" > ns_boost
+  if [ -f /etc/systemd/resolved.conf ]; then mkdir -p /etc/systemd/resolved.conf.d; printf '[Resolve]\nDNSStubListener=no\n' > /etc/systemd/resolved.conf.d/nostub.conf; systemctl restart systemd-resolved; fi
+  for x in 53/udp 88/udp 5300/udp 5353/udp 5354/udp 853/tcp 8053/tcp; do ufw allow $x comment 'dnstt' >/dev/null 2>&1; done
+  write_dnstt_py
+  dropbear_setup
+  fast_on
+  dns_boost_apply
+  echo "DNSTT suite installed: SlowDNS + FastDNS + DNSBoost, direct DoH/DoT, Dropbear on 127.0.0.1:109."
+}
+dnstt_account() {
+  local u p d exp host ip key ns fns bns r lat
+  read -rp "Username [test1]: " u; u=${u:-test1}
+  read -rp "Password [random]: " p; p=${p:-$(( RANDOM % 900000 + 100000 ))}
+  read -rp "Days valid [30]: " d; d=${d:-30}
+  exp=$(date -d "+$d days" +%F)
+  if id "$u" >/dev/null 2>&1; then usermod -e "$exp" "$u"; else useradd -M -s /bin/false -e "$exp" "$u"; fi
+  echo "$u:$p" | chpasswd
+  host=$(cat /etc/vpspanel/host); ip=$(cat /etc/vpspanel/ip); key=$(tr -d '\n' < /etc/slowdns/server.pub)
+  ns=$(cat /etc/slowdns/ns); fns=$(cat /etc/slowdns/ns_fast); bns=$(cat /etc/slowdns/ns_boost)
+  lat=""; for r in 94.140.14.14 208.67.222.222 64.6.64.6; do
+    t=$(ping -c1 -W1 $r 2>/dev/null | sed -n 's/.*time=\([0-9.]*\) ms/\1/p')
+    if [ -n "$t" ]; then lat="$lat $r(${t%%.*}ms)"; else lat="$lat $r(n/a)"; fi; done
+  echo -e "${C}┏━━ DNSTT SUITE ACCOUNT (SLOWDNS / FASTDNS / DNSBOOST) ━━┓${N}"
+  echo " Username         : $u"
+  echo " Password         : $p"
+  echo " Expiry Date      : $exp (${d}d)"
+  echo " Server IP / Host : $ip  |  $host"
+  echo " Public Key (Hex) : $key"
+  echo -e "${C}┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫${N}"
+  echo " 1) SLOWDNS (Safe / Carrier Compatible):"
+  echo "    NS Domain : $ns  UDP : 53, 88, 5300  MTU : 512  [OpenSSH Standard (127.0.0.1:22)]"
+  echo " 2) FASTDNS (High-Speed EDNS0 + Direct DoH / DoT):"
+  echo "    NS Domain : $fns  UDP : 53, 5353  MTU : 1232  [Dropbear Turbo (127.0.0.1:109)]"
+  echo "    Direct DoH: https://$host:8053/dns-query   DoT : $host:853"
+  echo " 3) DNSBOOST (Kernel 32MB + QoS EF + Turbo Engine):"
+  echo "    NS Domain : $bns  UDP : 53, 5354  MTU : 1232  [Dropbear Turbo (127.0.0.1:109)]"
+  echo "    Resolvers :$lat"
+  echo -e "${C}┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫${N}"
+  echo " HTTP Custom / DarkTunnel / ZIVPN / HTTP Injector Setup:"
+  echo " - Mode      : SlowDNS / DNSTT (SSH Direct + SlowDNS)"
+  echo " - DNS IP    : 1.1.1.1 (or 8.8.8.8)"
+  echo " - Name Server (NS) : $ns   (or $fns / $bns)"
+  echo " - Public Key       : $key"
+  echo " - SSH User / Pass  : $u / $p"
+  echo -e "${C}┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛${N}"
+}
+dnstt_doh() {
+  local ns key; ns=$(cat /etc/slowdns/ns); key=$(cat /etc/slowdns/server.pub)
+  { echo "DNSTT client setup (DoH / DoT / UDP)"; echo "NS domain  : $ns"; echo "Public key : $key"; echo
+    echo "Server side needs nothing extra: the DoH/DoT resolver forwards your queries to this server on UDP 53."
+    echo "Save the public key to a file on the client (server.pub), then run ONE of:"; echo
+    echo "# DoH (encrypted, HTTPS)"
+    echo "dnstt-client -doh https://dns.google/dns-query -pubkey-file server.pub $ns 127.0.0.1:7000"
+    echo "dnstt-client -doh https://cloudflare-dns.com/dns-query -pubkey-file server.pub $ns 127.0.0.1:7000"
+    echo "dnstt-client -doh https://dns.quad9.net/dns-query -pubkey-file server.pub $ns 127.0.0.1:7000"; echo
+    echo "# DoT (encrypted, TLS port 853)"
+    echo "dnstt-client -dot dns.google:853 -pubkey-file server.pub $ns 127.0.0.1:7000"
+    echo "dnstt-client -dot cloudflare-dns.com:853 -pubkey-file server.pub $ns 127.0.0.1:7000"
+    echo "dnstt-client -dot dns.quad9.net:853 -pubkey-file server.pub $ns 127.0.0.1:7000"; echo
+    echo "# Direct to this server (no public resolver; needs a real certificate for the domain)"
+    echo "dnstt-client -doh https://$(cat /etc/vpspanel/host):8053/dns-query -pubkey-file server.pub $ns 127.0.0.1:7000"
+    echo "dnstt-client -dot $(cat /etc/vpspanel/host):853 -pubkey-file server.pub $ns 127.0.0.1:7000"; echo
+    echo "# Plain UDP (not encrypted, easiest to detect)"
+    echo "dnstt-client -udp 8.8.8.8:53 -pubkey-file server.pub $ns 127.0.0.1:7000"; echo
+    echo "127.0.0.1:7000 then forwards to this server's SSH (port 22): log in with an SSH user from menu 1."
+    echo "In phone apps (SlowDNS/DNSTT apps): set NS domain + public key above, and choose DoH or DoT as the DNS type with one of the resolvers."
+  } | tee /root/dnstt-client-info.txt
+  echo; echo "Saved to /root/dnstt-client-info.txt"
+  read -rp "Also build dnstt-client on this server for testing? (y/N): " yn
+  [ "$yn" = y ] && { GOBIN=/usr/local/bin GOPATH=/tmp/gopath go install www.bamsoftware.com/git/dnstt.git/dnstt-client@latest && echo "dnstt-client installed in /usr/local/bin"; }
+  pause
+}
+dnstt_menu() {
+  clear; echo -e "${Y}== DNSTT SUITE (SlowDNS / FastDNS / DNSBoost + DoH/DoT) ==${N}"
+  if [ ! -f /etc/slowdns/ns_boost ]; then
+    echo "Suite not installed yet. Install all together?"; read -rp "(y/N): " yn; [ "$yn" = y ] || return
+    dnstt_install || { pause; return; }
+  fi
+  local u
+  for u in slowdns fastdns dnsboost dnstt-router dnstt-doh dropbear-dnstt; do printf "%-14s %s\n" "$u" "$(systemctl is-active $u 2>/dev/null)"; done
+  echo "Fast mode: $(cat /etc/slowdns/fast 2>/dev/null || echo off)   NS: $(cat /etc/slowdns/ns), $(cat /etc/slowdns/ns_fast), $(cat /etc/slowdns/ns_boost)"
+  echo "1) Create account  2) Fast mode ON  3) Fast mode OFF  4) Re-apply DNS Boost  5) Change NS domains  6) DoH / DoT client setup  x) Back"; read -rp "> " a
+  case $a in
+    1) dnstt_account; pause;;
+    2) fast_on; echo "Fast mode ON"; pause;;
+    3) fast_off; echo "Fast mode OFF"; pause;;
+    4) dns_boost;;
+    5) dnstt_install; pause;;
+    6) dnstt_doh;;
+  esac
+}
+
+# ---------- 16 ONLINE USERS ----------
+online_users() {
+  clear; echo -e "${Y}== SSH sessions ==${N}"; ps -eo args | grep '^sshd: ' | grep -v -e '\[priv\]' -e '\[listener\]' -e grep
+  echo -e "${Y}== WireGuard (handshake < 3 min) ==${N}"
+  wg show wg0 latest-handshakes 2>/dev/null | awk -v n="$(date +%s)" '$2>0 && n-$2<180{print $1}'
+  echo -e "${Y}== OpenVPN ==${N}"; grep '^CLIENT_LIST' /var/log/openvpn-status.log 2>/dev/null | cut -d, -f2,3
+  pause
+}
+
+# ---------- 17 USAGE ----------
+usage_menu() {
+  clear; ensure_pkg vnstat >/dev/null 2>&1; echo -e "${Y}== Traffic (vnstat) ==${N}"; vnstat 2>/dev/null || echo "vnstat is collecting data, check later"
+  echo -e "${Y}== WireGuard per peer ==${N}"; wg show wg0 transfer 2>/dev/null; pause
+}
+
+# ---------- DNS BOOST ----------
+dns_boost_apply() {
+  mkdir -p /etc/systemd/resolved.conf.d
+  printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8 9.9.9.9\nCache=yes\n' > /etc/systemd/resolved.conf.d/boost.conf
+  systemctl restart systemd-resolved
+  grep -q bbr /etc/sysctl.d/99-vpspanel.conf || printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' >> /etc/sysctl.d/99-vpspanel.conf
+  sysctl -p /etc/sysctl.d/99-vpspanel.conf >/dev/null
+}
+dns_boost() {
+  dns_boost_apply
+  echo "DNS set to 1.1.1.1 / 8.8.8.8 / 9.9.9.9 with cache, BBR enabled ($(sysctl -n net.ipv4.tcp_congestion_control))"; pause
+}
+
+# ---------- 8 TOOLS ----------
+get_cert() {
+  read -rp "Domain (A record must point to $(cat /etc/vpspanel/ip)): " d; d=$(echo "$d" | tr -d ' ' | tr 'A-Z' 'a-z'); [ -z "$d" ] && return
+  ufw allow 80/tcp >/dev/null 2>&1; ufw allow 443/tcp >/dev/null 2>&1
+  ensure_pkg certbot
+  if certbot certonly --standalone -d "$d" --register-unsafely-without-email --agree-tos -n; then
+    cp /etc/letsencrypt/live/$d/fullchain.pem /etc/vpspanel/cert.pem; cp /etc/letsencrypt/live/$d/privkey.pem /etc/vpspanel/key.pem; chmod 644 /etc/vpspanel/key.pem
+    echo "$d" > /etc/vpspanel/host; echo 1 > /etc/vpspanel/realcert
+    echo "0 3 1 * * root certbot renew -q --deploy-hook 'cp /etc/letsencrypt/live/$d/fullchain.pem /etc/vpspanel/cert.pem; cp /etc/letsencrypt/live/$d/privkey.pem /etc/vpspanel/key.pem; systemctl restart xray; systemctl try-restart dnstt-doh'" > /etc/cron.d/vpspanel-cert
+    for u in xray hysteria-server sing-box dnstt-doh; do systemctl cat $u >/dev/null 2>&1 && systemctl restart $u; done
+    echo "Certificate installed for $d. Links created from now on use the domain. Existing Trojan/Hysteria/AnyTLS links need allowInsecure turned off or re-creating."
+  else
+    echo "Failed. Check the provider's cloud firewall for TCP 80/443 and the DNS A record."
+  fi
+  pause
+}
+
+fw_allow() { # port/proto: add only if no identical rule exists yet
+  if ufw show added 2>/dev/null | grep -Eq "^ufw allow $1( |$)"; then echo "  skip $1 (already open)"; else ufw allow "$1" comment "${2:-vpspanel}" >/dev/null 2>&1 && echo "  opened $1"; fi
+}
+open_all_ports() {
+  command -v ufw >/dev/null 2>&1 || { apt-get install -y ufw >/dev/null 2>&1; }
+  local sp x
+  # SSH first, so enabling the firewall can never lock us out
+  for sp in 22 $(ss -tlnp 2>/dev/null | awk '/sshd/{n=split($4,a,":"); print a[n]}' | sort -u); do fw_allow ${sp}/tcp ssh; done
+  for x in 80/tcp 443/tcp 8080/tcp 8880/tcp 8444/tcp 7100:7900/tcp 7300/tcp 853/tcp 8053/tcp \
+           51820/udp 1194/udp 8443/udp 53/udp 88/udp 5300/udp 5353/udp 5354/udp 5667/udp; do
+    fw_allow $x
+  done
+  ufw status | grep -q 'zivpn range' && echo "ZIVPN range 6000-19999/udp: ON (kept)" || echo "ZIVPN range 6000-19999/udp: OFF (enable it in menu 7)"
+  ufw --force enable >/dev/null 2>&1
+  echo -e "${G}All panel ports opened on this server's firewall (ufw).${N}"
+  echo "SSH kept open. NOTE: a cloud firewall in your VPS provider panel is separate; open the same ports there."
+  ufw status | head -50
+}
+
+tools_menu() {
+  clear; echo -e "${Y}== TOOLS ==${N}"; echo "1) Speedtest  2) Restart all services  3) Open ALL panel ports (firewall)  4) Update panel packages  5) Get Let's Encrypt certificate  x) Back"; read -rp "> " a
+  case $a in
+    1) ensure_pkg speedtest-cli; speedtest-cli --simple; pause;;
+    2) for s in xray wg-quick@wg0 openvpn-server@server hysteria-server sing-box slowdns fastdns dnsboost dnstt-router dnstt-doh udpgw zivpn dropbear-dnstt; do systemctl cat $s >/dev/null 2>&1 && systemctl restart $s; done; echo Done; pause;;
+    3) open_all_ports; ss -tulnp | awk 'NR==1||/LISTEN|UNCONN/{print $1,$5,$7}' | column -t; pause;;
+    4) apt-get update -y && apt-get upgrade -y; pause;;
+    5) get_cert;;
+  esac
+}
+
+zivpn_range() {
+  if [ "$1" = on ]; then
+    cat > /etc/systemd/system/zivpn-nat.service <<EOC
+[Unit]
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/iptables -t nat -A PREROUTING -i $NIC -p udp --dport 6000:8442 -j REDIRECT --to-ports 5667
+ExecStart=/sbin/iptables -t nat -A PREROUTING -i $NIC -p udp --dport 8444:19999 -j REDIRECT --to-ports 5667
+ExecStop=/sbin/iptables -t nat -D PREROUTING -i $NIC -p udp --dport 6000:8442 -j REDIRECT --to-ports 5667
+ExecStop=/sbin/iptables -t nat -D PREROUTING -i $NIC -p udp --dport 8444:19999 -j REDIRECT --to-ports 5667
+[Install]
+WantedBy=multi-user.target
+EOC
+    ufw allow 6000:8442/udp comment 'zivpn range' >/dev/null 2>&1; ufw allow 8444:19999/udp comment 'zivpn range' >/dev/null 2>&1
+    systemctl daemon-reload; systemctl enable --now zivpn-nat; systemctl restart zivpn-nat; echo "Range ON."
+  else
+    systemctl disable --now zivpn-nat 2>/dev/null; rm -f /etc/systemd/system/zivpn-nat.service; systemctl daemon-reload
+    ufw delete allow 6000:8442/udp >/dev/null 2>&1; ufw delete allow 8444:19999/udp >/dev/null 2>&1; echo "Range OFF."
+  fi
+  pause
+}
+
+zivpn_menu() {
+  clear; echo -e "${Y}== UDP ZIVPN (UDP 5667) ==${N}"
+  if ! systemctl cat zivpn >/dev/null 2>&1; then
+    [ "$(uname -m)" = x86_64 ] || { echo "Only x86_64 servers are supported."; pause; return; }
+    echo "This downloads a third-party closed-source binary (github.com/zahidbd2/udp-zivpn, release udp-zivpn_1.4.9)"
+    echo "and runs it as root. Its source is not published."
+    read -rp "Continue? (y/N): " yn; [ "$yn" = y ] || return
+    curl -fsSL -o /tmp/zivpn.bin https://github.com/zahidbd2/udp-zivpn/releases/download/udp-zivpn_1.4.9/udp-zivpn-linux-amd64 || { echo "Download failed"; pause; return; }
+    [ "$(sha256sum /tmp/zivpn.bin | cut -d' ' -f1)" = df6658c195882ff2f6cefb44050e8cb2c238ceb2b6e3fbefb931698f4f0519cb ] || { echo "Checksum mismatch, aborting."; rm -f /tmp/zivpn.bin; pause; return; }
+    install -m 755 /tmp/zivpn.bin /usr/local/bin/zivpn; rm -f /tmp/zivpn.bin
+    mkdir -p /etc/zivpn
+    openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 -subj "/CN=zivpn" -keyout /etc/zivpn/zivpn.key -out /etc/zivpn/zivpn.crt 2>/dev/null
+    read -rp "Password(s), comma separated [zi]: " pw; pw=${pw:-zi}
+    jq -n --arg p "$pw" '{listen:":5667",cert:"/etc/zivpn/zivpn.crt",key:"/etc/zivpn/zivpn.key",obfs:"zivpn",auth:{mode:"passwords",config:($p|split(",")|map(gsub(" ";"")))}}' > /etc/zivpn/config.json
+    sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 >/dev/null
+    cat > /etc/systemd/system/zivpn.service <<EOC
+[Unit]
+Description=zivpn VPN Server
+After=network.target
+[Service]
+WorkingDirectory=/etc/zivpn
+ExecStart=/usr/local/bin/zivpn server -c /etc/zivpn/config.json
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOC
+    ufw allow 5667/udp comment 'zivpn' >/dev/null 2>&1
+    systemctl daemon-reload; systemctl enable --now zivpn
+  fi
+  ufw allow 5667/udp comment 'zivpn' >/dev/null 2>&1
+  [ -f /etc/systemd/system/zivpn-nat.service ] && range="ON (UDP 6000-19999 -> 5667)" || range="OFF (only UDP 5667 is open)"
+  echo "Status: $(systemctl is-active zivpn)"; echo "Server: $IP   Passwords: $(jq -r '.auth.config|join(", ")' /etc/zivpn/config.json)"
+  echo "Port range forwarding: $range"
+  echo "1) Add password  2) Remove password  3) Turn ON port range 6000-19999  4) Turn OFF port range  x) Back"; read -rp "> " a
+  case $a in
+    3) zivpn_range on;;
+    4) zivpn_range off;;
+    1) read -rp "New password: " p; [ -n "$p" ] && jq --arg p "$p" '.auth.config+=[$p]' /etc/zivpn/config.json > /tmp/z.json && mv /tmp/z.json /etc/zivpn/config.json && systemctl restart zivpn;;
+    2) read -rp "Password to remove: " p; jq --arg p "$p" '.auth.config-=[$p]' /etc/zivpn/config.json > /tmp/z.json && mv /tmp/z.json /etc/zivpn/config.json && systemctl restart zivpn;;
+  esac
+}
+
+# ---------- DASHBOARD ----------
+LBL='\e[38;5;45m'; VAL='\e[38;5;48m'; YEL='\e[38;5;227m'; MAG='\e[38;5;207m'; TTL='\e[1;38;5;227m'; GRY='\e[38;5;240m'; FIL='\e[38;5;48m'
+PAL=(57 93 129 165 201 207 213 177 141 105 69 63)
+BW=50
+gline() { # count, start position
+  local n=$1 s=$2 i c
+  for ((i=0;i<n;i++)); do c=${PAL[$(( (s+i)*${#PAL[@]}/BW ))]}; printf '\e[38;5;%sm─' "$c"; done
+}
+gtop() { local t=" $1 " l r; l=$(( (BW-2-${#t})/2 )); r=$(( BW-2-${#t}-l ))
+  printf '\e[38;5;57m┌'; gline $l 1; printf "${TTL}%s" "$t"; gline $r $((l+${#t}+1)); printf '\e[38;5;63m┐\e[0m\n'; }
+gbot() { printf '\e[38;5;57m└'; gline $((BW-2)) 1; printf '\e[38;5;63m┘\e[0m\n'; }
+bar() { # percent width
+  local p=${1%.*} w=${2:-16} f i o="${GRY}["
+  [ -z "$p" ] && p=0; [ "$p" -gt 100 ] && p=100
+  f=$(( p*w/100 )); [ "$p" -gt 0 ] && [ "$f" -eq 0 ] && f=1
+  for ((i=0;i<w;i++)); do if [ $i -lt $f ]; then o+="${FIL}█"; else o+="${GRY}░"; fi; done
+  printf '%b%b]\e[0m' "$o" "$GRY"
+}
+human() { awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB",u," ");i=1;while(b>=1024&&i<5){b/=1024;i++}; if(i==1)printf "%d B",b; else printf "%.2f %s",b,u[i]}'; }
+cpu_tenths() {
+  local a b c d e f g h t1 i1 t2 i2 dt
+  read -r _ a b c d e f g h _ < /proc/stat; t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e))
+  sleep 0.2
+  read -r _ a b c d e f g h _ < /proc/stat; t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
+  dt=$((t2-t1)); [ "$dt" -le 0 ] && { echo 0; return; }
+  echo $(( (dt-(i2-i1))*1000/dt ))
+}
+uptime_short() { local s d h m; s=$(cut -d. -f1 /proc/uptime); d=$((s/86400)); h=$((s%86400/3600)); m=$((s%3600/60)); [ $d -gt 0 ] && printf '%dd %dh %dm' $d $h $m || printf '%dh %dm' $h $m; }
+bw_get() { # echo: today yesterday month total (bytes)
+  command -v vnstat >/dev/null 2>&1 || { echo "- - - -"; return; }
+  local ty tm td yy ym yd
+  read -r ty tm td <<<"$(date +'%Y %-m %-d')"; read -r yy ym yd <<<"$(date -d yesterday +'%Y %-m %-d')"
+  vnstat --json 2>/dev/null | jq -r --arg n "$NIC" --argjson ty $ty --argjson tm $tm --argjson td $td --argjson yy $yy --argjson ym $ym --argjson yd $yd '
+    ((.interfaces|map(select(.name==$n))[0]) // .interfaces[0]) as $i
+    | def s(x): (x.rx+x.tx);
+      ([$i.traffic.day[]?|select(.date.year==$ty and .date.month==$tm and .date.day==$td)|s(.)]|add // 0) as $t
+    | ([$i.traffic.day[]?|select(.date.year==$yy and .date.month==$ym and .date.day==$yd)|s(.)]|add // 0) as $y
+    | ([$i.traffic.month[]?|select(.date.year==$ty and .date.month==$tm)|s(.)]|add // 0) as $m
+    | (($i.traffic.total // {rx:0,tx:0})|s(.)) as $a
+    | "\($t) \($y) \($m) \($a)"' 2>/dev/null || echo "- - - -"
+}
+bwfmt() { [ "$1" = "-" ] && echo "N/A" || human "$1"; }
+xcount() { jq -r --arg t "$1" '[.inbounds[]?|select(.tag==$t)|.settings.clients|length]|add // 0' $XC 2>/dev/null || echo 0; }
+dashboard() {
+  local isp os bbr cpu cpun ram_u ram_t ram_p dsk_u dsk_t dsk_p
+  isp=$(cat /etc/vpspanel/isp 2>/dev/null); isp=${isp:-Unknown}
+  os=$(. /etc/os-release; echo "$PRETTY_NAME")
+  bbr=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null | tr 'a-z' 'A-Z')
+  cpu=$(cpu_tenths); cpun=$(nproc)
+  read -r ram_t ram_u <<<"$(free -m | awk '/^Mem:/{print $2, $3}')"; ram_p=$(( ram_u*100/ram_t ))
+  read -r dsk_u dsk_t dsk_p <<<"$(df -h / | awk 'NR==2{print $3, $2, $5}')"
+  gtop "SYSTEM DASHBOARD"
+  printf "${LBL}%-12s${N}: ${VAL}%-22.22s${N} ${LBL}%-5s${N}: ${YEL}%s${N}\n" ISP "$isp" IP "$(cat /etc/vpspanel/ip)"
+  printf "${LBL}%-12s${N}: ${VAL}%-22.22s${N} ${LBL}%-5s${N}: ${VAL}%s${N}\n" OS "$os" BBR "${bbr:-OFF}"
+  printf "${LBL}%-12s${N}: ${VAL}%-22s${N} ${LBL}%-5s${N}: ${MAG}%s${N}\n" UPTIME "$(uptime_short)" HOST "$IP"
+  printf "${LBL}%-12s${N}: %s ${VAL}%d.%d%% (%s Core)${N}\n" "CPU USAGE" "$(bar $((cpu/10)))" $((cpu/10)) $((cpu%10)) "$cpun"
+  printf "${LBL}%-12s${N}: %s ${VAL}%sMB / %sMB (%s%%)${N}\n" "RAM USAGE" "$(bar $ram_p)" "$ram_u" "$ram_t" "$ram_p"
+  printf "${LBL}%-12s${N}: %s ${VAL}%s/%s (%s)${N}\n" "DISK USAGE" "$(bar ${dsk_p%\%})" "$dsk_u" "$dsk_t" "$dsk_p"
+  printf "${LBL}%-12s${N}: ${VAL}%s${N}\n" "SERVER TIME" "$(date -u +'%d-%m-%Y %H:%M:%S')"
+  gbot
+  local t y m a; read -r t y m a <<<"$(bw_get)"
+  gtop "BANDWIDTH"
+  printf "${LBL}%-9s${N}: ${VAL}%-14s${N} ${LBL}%-10s${N}: ${VAL}%s${N}\n" TODAY "$(bwfmt $t)" YESTERDAY "$(bwfmt $y)"
+  printf "${LBL}%-9s${N}: ${VAL}%-14s${N} ${LBL}%-10s${N}: ${VAL}%s${N}\n" MONTH "$(bwfmt $m)" TOTAL "$(bwfmt $a)"
+  gbot
+  local vm vl tj ss sh zi hy wg dn tot on o1 o2 o3
+  vm=$(xcount vmess); vl=$(xcount vless); tj=$(xcount trojan); ss=$(xcount ssws)
+  sh=$(awk -F: '$3>=1000 && $7=="/bin/false"' /etc/passwd | wc -l)
+  zi=$(jq -r '.auth.config|length' /etc/zivpn/config.json 2>/dev/null || echo 0)
+  hy=$(grep -c . /etc/vpspanel/hy_users 2>/dev/null || true); hy=${hy:-0}
+  wg=$(grep -c '^\[Peer\]' /etc/wireguard/wg0.conf 2>/dev/null || true); wg=${wg:-0}
+  dn=0; systemctl is-active --quiet slowdns 2>/dev/null && dn=$sh
+  tot=$((vm+vl+tj+ss+sh+zi+hy+wg))
+  o1=$(ps -eo args 2>/dev/null | grep -E '^sshd: [^ ]+@' | grep -vc '^sshd: root' || true)
+  o2=$(wg show wg0 latest-handshakes 2>/dev/null | awk -v n="$(date +%s)" '$2>0 && n-$2<180' | wc -l)
+  o3=$(grep -c '^CLIENT_LIST' /var/log/openvpn-status.log 2>/dev/null || true)
+  on=$(( ${o1:-0} + ${o2:-0} + ${o3:-0} ))
+  gtop "USER STATS"
+  printf "${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-7s${N}: ${VAL}%s${N}\n" VMESS $vm VLESS $vl TROJAN $tj
+  printf "${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-7s${N}: ${VAL}%s${N}\n" SSWS $ss SSH $sh ZIVPN $zi
+  printf "${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-6s${N}: ${VAL}%-9s${N}${LBL}%-7s${N}: ${VAL}%s${N}\n" DNSTT $dn HY2 $hy "WG VPN" $wg
+  printf "${LBL}%-6s${N}: ${YEL}%-9s${N}${LBL}%-6s${N}: ${VAL}%s${N}\n" TOTAL $tot ONLINE $on
+  gbot
+}
+
+while true; do
+  clear
+  dashboard
+  gtop SERVICE
+  printf "${C}XRAY      :${N} %-22b ${C}OPENVPN   :${N} %b\n" "$(st xray)" "$(st openvpn-server@server)"
+  printf "${C}SSH       :${N} %-22b ${C}HYSTERIA  :${N} %b\n" "$(st ssh)" "$(st hysteria-server)"
+  printf "${C}WIREGUARD :${N} %-22b ${C}ANYTLS    :${N} %b\n" "$(st wg-quick@wg0)" "$(st sing-box)"
+  printf "${C}UDPGW     :${N} %-22b ${C}DNSTT     :${N} %b\n" "$(st udpgw)" "$(st slowdns)"
+  printf "${C}ZIVPN     :${N} %b\n" "$(st zivpn)"
+  gbot
+  gtop "MAIN MENU"
+  echo -e " ${Y}<1>${N}  SSH          ${Y}<9>${N}  STATUS"
+  echo -e " ${Y}<2>${N}  VMESS        ${Y}<10>${N} CLEAR RAM"
+  echo -e " ${Y}<3>${N}  VLESS        ${Y}<11>${N} REBOOT VPS"
+  echo -e " ${Y}<4>${N}  TROJAN       ${Y}<12>${N} UNINSTALL"
+  echo -e " ${Y}<5>${N}  SSWS         ${Y}<13>${N} UDP CUSTOM"
+  echo -e " ${Y}<6>${N}  WIREGUARD    ${Y}<14>${N} OPENVPN"
+  echo -e " ${Y}<7>${N}  UDP ZIVPN    ${Y}<15>${N} DNSTT   "
+  echo -e " ${Y}<8>${N}  TOOLS        ${Y}<16>${N} ONLINE USERS"
+  echo -e " ${Y}<17>${N} USAGE        ${Y}<18>${N} HYSTERIA"
+  echo -e " ${Y}<19>${N} ANYTLS"
+  echo -e " ${Y}<x>${N}  EXIT"
+  gbot
+  read -rp "Select: " o
+  case $o in
+    1) ssh_menu;; 2) xray_menu VMESS vmess;; 3) xray_menu VLESS vless;; 4) xray_menu TROJAN trojan;;
+    5) ssws_menu;; 6) wg_menu;; 7) zivpn_menu;; 8) tools_menu;; 9) status_menu;;
+    10) sync; echo 3 > /proc/sys/vm/drop_caches; echo "RAM cache cleared"; sleep 1;;
+    11) read -rp "Reboot? (y/n) " y; [ "$y" = y ] && reboot;;
+    12) uninstall;; 13) udpc_menu;; 14) ovpn_menu;; 15) dnstt_menu;; 16) online_users;; 17) usage_menu;;
+    18) hy_menu;; 19) any_menu;; x|X) exit 0;;
+  esac
+done
+MENU
+chmod +x /usr/local/bin/menu
+
+# daily cleanup of expired xray users
+cat > /usr/local/bin/vpspanel-expire <<'EOF'
+#!/bin/bash
+XC=/usr/local/etc/xray/config.json; T=$(date +%F); ch=0
+while read -r tag name exp; do
+  [ -n "$name" ] && [[ "$exp" < "$T" ]] && {
+    jq --arg n "$name" '(.inbounds[].settings.clients)|=map(select(.email!=$n))' $XC > /tmp/x.json && mv /tmp/x.json $XC
+    sed -i "/ $name /d" /etc/vpspanel/expiry.db; ch=1; }
+done < /etc/vpspanel/expiry.db
+[ $ch = 1 ] && systemctl restart xray
+EOF
+chmod +x /usr/local/bin/vpspanel-expire; touch /etc/vpspanel/expiry.db
+echo "0 0 * * * root /usr/local/bin/vpspanel-expire" > /etc/cron.d/vpspanel
+
+
+systemctl enable --now xray wg-quick@wg0
+echo
+echo "Installed. Host: $HOST"
+echo "Type: menu"
